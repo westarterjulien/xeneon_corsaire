@@ -8,11 +8,15 @@ import { AppIcon } from "../apps/AppIcon";
 import { ActionForm, defaultAction, summary } from "../shortcuts/ShortcutsEditor";
 import { FaceVisual } from "./face";
 import { useSoftDim } from "../../sdk/brightness";
+import { useSoundboard } from "../../sdk/soundboard";
 import { atPath, COLORS, newId, onColor, runSteps, setAtPath, sharexFolder, type BrightnessStep, type ButtonFace, type ButtonImage, type DeckButton, type Step } from "./model";
 
 const BRIGHTNESS_TARGETS: Record<BrightnessStep["target"], string> = { edge: "Edge", others: "autres écrans", all: "tous les écrans" };
 
-function stepSummary(s: Step): string {
+function stepSummary(s: Step, sounds: { id: string; name: string }[] = []): string {
+  if (s.kind === "sound") return `Son : ${sounds.find((x) => x.id === s.soundId)?.name ?? "à choisir"}`;
+  if (s.kind === "stopSounds") return "Arrêter tous les sons";
+  if (s.kind === "micNext") return "Micro suivant (casque ↔ micro…)";
   if (s.kind === "delay") return `Pause ${(s.ms / 1000).toLocaleString("fr-FR")} s`;
   if (s.kind === "audio") return s.target === "input" ? "Micro : couper / réactiver" : "Son : couper / réactiver";
   if (s.kind === "brightness") {
@@ -203,13 +207,14 @@ function FaceForm({ face, onChange }: { face: ButtonFace; onChange: (f: Partial<
 function StepsForm({ steps, onChange }: { steps: Step[]; onChange: (s: Step[]) => void }) {
   const [open, setOpen] = useState<number | null>(steps.length ? null : null);
   const set = (i: number, s: Step) => onChange(steps.map((x, j) => (j === i ? s : x)));
+  const { sounds } = useSoundboard();
   return (
     <div className="dke-steps">
       {steps.map((s, i) => (
         <div key={i} className={`dke-step ${open === i ? "is-open" : ""}`}>
           <div className="dke-step-head">
             <span className="dke-step-n">{i + 1}</span>
-            <button type="button" className="dke-step-sum" onClick={() => setOpen(open === i ? null : i)}>{stepSummary(s)}</button>
+            <button type="button" className="dke-step-sum" onClick={() => setOpen(open === i ? null : i)}>{stepSummary(s, sounds)}</button>
             <button type="button" className="apk-btn" disabled={i === 0} onClick={() => { const n = [...steps]; [n[i - 1], n[i]] = [n[i], n[i - 1]]; onChange(n); }} aria-label="Monter"><Icon name="chevronLeft" style={{ transform: "rotate(90deg)" }} /></button>
             <button type="button" className="apk-btn danger" onClick={() => { onChange(steps.filter((_, j) => j !== i)); setOpen(null); }} aria-label="Supprimer"><Icon name="close" /></button>
           </div>
@@ -236,6 +241,19 @@ function StepsForm({ steps, onChange }: { steps: Step[]; onChange: (s: Step[]) =
                   <input type="number" min={0} max={100} step={5} value={s.value} onChange={(e) => set(i, { ...s, value: Math.max(0, Math.min(100, Number(e.target.value) || 0)) })} aria-label="Pourcentage" />
                   %
                 </div>
+              ) : s.kind === "sound" ? (
+                sounds.length ? (
+                  <select value={s.soundId} onChange={(e) => set(i, { kind: "sound", soundId: e.target.value })} aria-label="Son">
+                    {!sounds.some((x) => x.id === s.soundId) && <option value="">Choisir un son…</option>}
+                    {sounds.map((x) => (
+                      <option key={x.id} value={x.id}>{x.name}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="form-help">Aucun son : ajoute-les dans le Studio → Soundboard.</span>
+                )
+              ) : s.kind === "stopSounds" || s.kind === "micNext" ? (
+                <span className="form-help">{s.kind === "stopSounds" ? "Coupe tous les sons de la soundboard en cours." : "Passe au micro suivant ; le micro actif s'affiche sous la touche."}</span>
               ) : s.kind === "audio" ? (
                 <select value={s.target} onChange={(e) => set(i, { kind: "audio", target: e.target.value as "input" | "output" })}>
                   <option value="input">Couper / réactiver le micro</option>
@@ -253,6 +271,9 @@ function StepsForm({ steps, onChange }: { steps: Step[]; onChange: (s: Step[]) =
         <button type="button" className="chip" onClick={() => onChange([...steps, { kind: "delay", ms: 1000 }])}><Icon name="clock" /> Pause</button>
         <button type="button" className="chip" onClick={() => onChange([...steps, { kind: "audio", target: "input" }])}><Icon name="mic" /> Micro</button>
         <button type="button" className="chip" onClick={() => { onChange([...steps, { kind: "brightness", target: "edge", mode: "set", value: 50 }]); setOpen(steps.length); }}><Icon name="sun" /> Luminosité</button>
+        <button type="button" className="chip" onClick={() => { onChange([...steps, { kind: "sound", soundId: sounds[0]?.id ?? "" }]); setOpen(steps.length); }}><Icon name="music" /> Son</button>
+        <button type="button" className="chip" onClick={() => onChange([...steps, { kind: "stopSounds" }])}><Icon name="pause" /> Arrêter les sons</button>
+        <button type="button" className="chip" onClick={() => onChange([...steps, { kind: "micNext" }])}><Icon name="mic" /> Micro suivant</button>
       </div>
     </div>
   );
@@ -263,11 +284,12 @@ function TestSteps({ steps }: { steps: Step[] }) {
   const [res, setRes] = useState<{ ok: boolean; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const softDim = useSoftDim();
+  const soundboard = useSoundboard();
   const test = async () => {
     setBusy(true);
     setRes(null);
     try {
-      await runSteps(steps, () => {}, softDim);
+      await runSteps(steps, () => {}, { softDim, soundboard });
       setRes({ ok: true, msg: "Action lancée sans erreur." });
     } catch (e) {
       setRes({ ok: false, msg: String(e).replace(/^Error: /, "") });
@@ -284,6 +306,7 @@ function TestSteps({ steps }: { steps: Step[] }) {
 }
 
 export function DeckEditor({ value, onChange }: SettingEditorProps) {
+  const { sounds } = useSoundboard();
   const root = (Array.isArray(value) ? value : []) as DeckButton[];
   const [sharexNote, setSharexNote] = useState<string | null>(null);
   const [path, setPath] = useState<string[]>([]);
@@ -316,7 +339,7 @@ export function DeckEditor({ value, onChange }: SettingEditorProps) {
             <span className="sce-text">
               <span className="sce-name">{b.label || "Sans nom"}</span>
               <span className="sce-sum">
-                {b.children ? `Dossier · ${b.children.length} bouton${b.children.length > 1 ? "s" : ""}` : b.steps.length ? b.steps.map(stepSummary).join(" → ") : "Aucune action"}
+                {b.children ? `Dossier · ${b.children.length} bouton${b.children.length > 1 ? "s" : ""}` : b.steps.length ? b.steps.map((s) => stepSummary(s, sounds)).join(" → ") : "Aucune action"}
                 {b.alt ? " · 2 états" : ""}
               </span>
             </span>

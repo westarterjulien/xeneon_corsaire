@@ -3,10 +3,11 @@ import { Kicker } from "../../sdk/components";
 import { Icon } from "../../sdk/icons";
 import { usePages } from "../../sdk/page";
 import { useSoftDim } from "../../sdk/brightness";
+import { useSbStatus, useSoundboard } from "../../sdk/soundboard";
 import { defineWidget } from "../../sdk/types";
 import { DeckEditor } from "./DeckEditor";
 import { FaceVisual } from "./face";
-import { atPath, DEFAULT_DECK, onColor, runSteps, type ButtonFace, type DeckButton } from "./model";
+import { atPath, DEFAULT_DECK, onColor, runSteps, soundOf, type ButtonFace, type DeckButton } from "./model";
 import "./deck.css";
 
 interface Settings {
@@ -17,7 +18,8 @@ interface Settings {
   states: Record<string, boolean>;
 }
 
-function Face({ face, folder }: { face: ButtonFace; folder?: boolean }) {
+/** `progress` (0 à 1) : son en cours de lecture ; `sub` : précision sous le libellé (micro actif…). */
+function Face({ face, folder, progress, sub }: { face: ButtonFace; folder?: boolean; progress?: number; sub?: string }) {
   const filled = !!face.color;
   return (
     <>
@@ -27,8 +29,10 @@ function Face({ face, folder }: { face: ButtonFace; folder?: boolean }) {
       >
         <FaceVisual face={face} size="calc(var(--s) * .5)" />
         {folder && <span className="dk-folder-dot" />}
+        {progress !== undefined && <span className="dk-progress" style={{ "--p": Math.min(1, Math.max(0, progress)) } as CSSProperties} />}
       </span>
       <span className="dk-label">{face.label}</span>
+      {sub && <span className="dk-sub">{sub}</span>}
     </>
   );
 }
@@ -48,6 +52,7 @@ export default defineWidget<Settings>({
   component: ({ settings, updateSettings }) => {
     const pages = usePages();
     const softDim = useSoftDim();
+    const soundboard = useSoundboard();
     const [path, setPath] = useState<string[]>([]);
     const [busy, setBusy] = useState<string | null>(null);
     const [failed, setFailed] = useState<{ id: string; msg: string } | null>(null);
@@ -57,6 +62,10 @@ export default defineWidget<Settings>({
     const cols = Math.max(1, settings.columns || 3);
     const count = list.length + (path.length ? 1 : 0);
     const rows = Math.max(1, Math.ceil(count / cols));
+    // État de la soundboard : rapide seulement si des touches jouent des sons (barre de progression).
+    const live = list.some((b) => soundOf(b.steps) || b.steps.some((s) => s.kind === "micNext"));
+    const { value: sb } = useSbStatus(list.some((b) => soundOf(b.steps)));
+    const playing = new Map((live ? sb?.playing ?? [] : []).map((p) => [p.id, p.len > 0 ? p.pos / p.len : 0]));
 
     const press = async (b: DeckButton) => {
       if (b.children) {
@@ -66,7 +75,7 @@ export default defineWidget<Settings>({
       const second = !!b.alt && !!states[b.id];
       setBusy(b.id);
       try {
-        await runSteps(second ? b.alt!.steps : b.steps, pages.goTo, softDim);
+        await runSteps(second ? b.alt!.steps : b.steps, pages.goTo, { softDim, soundboard });
         if (b.alt) updateSettings({ states: { ...states, [b.id]: !second } });
       } catch (e) {
         console.error("[deck]", b.label, e);
@@ -91,9 +100,12 @@ export default defineWidget<Settings>({
           {list.map((b) => {
             const second = !!b.alt && !!states[b.id];
             const face: ButtonFace = second ? { ...b, ...b.alt } : b;
+            const sid = soundOf(b.steps);
+            const progress = sid ? playing.get(sid) : undefined;
+            const sub = b.steps.some((s) => s.kind === "micNext") ? sb?.mic ?? undefined : undefined;
             return (
-              <button key={b.id} className={`dk-btn ${second ? "is-on" : ""} ${busy === b.id ? "is-busy" : ""} ${failed?.id === b.id ? "is-err" : ""}`} onClick={() => press(b)}>
-                <Face face={face} folder={!!b.children} />
+              <button key={b.id} className={`dk-btn ${second ? "is-on" : ""} ${progress !== undefined ? "is-playing" : ""} ${busy === b.id ? "is-busy" : ""} ${failed?.id === b.id ? "is-err" : ""}`} onClick={() => press(b)}>
+                <Face face={face} folder={!!b.children} progress={progress} sub={sub} />
               </button>
             );
           })}

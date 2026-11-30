@@ -21,6 +21,7 @@ Application **Tauri 2** (backend Rust + interface React/TypeScript), légère et
 | Page web | Intègre Home Assistant, Grafana, etc. |
 | Applications | Tes logiciels en un toucher, avec leurs vraies icônes (recherche parmi les applis installées ou chemin d'un .exe) |
 | Son | Volume et sourdine de la sortie et du micro, volume de chaque appli |
+| Soundboard (Deck) | Sons joués dans les appels (Teams, Meet, WhatsApp, Discord…) via VB-CABLE ; touches son, « Tout arrêter », « Micro suivant » |
 | Luminosité | Vraie luminosité de l'Edge et des autres écrans (DDC/CI) ; voile logiciel si l'Edge ne répond pas |
 | Batteries | Périphériques sans fil Logitech (G HUB, interface non officielle) et Corsair (SDK iCUE officiel, téléchargé chez Corsair et vérifié) |
 | Réseau | Débit descendant / montant en direct, ping, adresses IP locale et publique |
@@ -52,6 +53,21 @@ npm install
 npm run tauri dev      # développement, rechargement à chaud
 npm run tauri build    # installateur dans src-tauri\target\release\bundle\
 ```
+
+### Soundboard : des sons dans tes appels
+
+Studio → **Soundboard** :
+1. Installer une fois [VB-CABLE](https://vb-audio.com/Cable/) (gratuit) : clic droit sur `VBCABLE_Setup_x64.exe` → Exécuter en
+   tant qu'administrateur → Install Driver, puis redémarrer.
+2. Activer la soundboard. Edge Studio mélange ton vrai micro et les sons et les envoie dans « CABLE Output », qui devient
+   le micro par défaut de Windows tant qu'Edge Studio tourne (ton vrai micro revient en quittant). Dans Teams, Meet,
+   WhatsApp, Discord : laisser le micro sur « Par défaut ».
+3. **Ajouter des sons** (MP3, WAV, OGG, FLAC) : ils sont copiés dans le dossier de l'appli ; les supprimer dans le Studio
+   efface le fichier. **Créer la page Stream Deck** : une page entière de touches (tes autres pages ne changent pas).
+
+Micro utilisé : le premier branché de la liste du Studio ; changer de micro dans Windows est repris automatiquement, et la
+touche « Micro » de l'Edge passe de l'un à l'autre. Les sons s'entendent aussi dans ton casque (volume séparé).
+Edge Studio doit tourner pendant les appels (sinon le micro par défaut est déjà rétabli).
 
 ### Toucher l'Edge pendant un jeu
 
@@ -163,6 +179,7 @@ src/
 src-tauri/src/
   display.rs         détection de l'Edge et placement de la fenêtre
   brightness.rs      luminosité des écrans par DDC/CI (dxva2), un seul échange à la fois
+  soundboard/        moteur audio (WASAPI) micro + sons → VB-CABLE, décodage (symphonia), micro par défaut (IPolicyConfig)
   touch.rs           toucher sans voler le focus (WS_EX_NOACTIVATE) ni la souris (position restaurée)
   updater.rs         mise à jour automatique depuis les Releases GitHub (installateur NSIS silencieux)
   system.rs          CPU/RAM (sysinfo) + capteurs LibreHardwareMonitor

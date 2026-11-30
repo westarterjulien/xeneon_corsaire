@@ -16,6 +16,7 @@ mod keys;
 mod media;
 mod network;
 mod secret;
+mod soundboard;
 mod studio;
 mod system;
 mod taskbar;
@@ -32,6 +33,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let _ = studio::open(app);
         }))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(system::SystemState::default())
         // Fichiers des widgets perso : edgewidget://localhost/<id>/… (http://edgewidget.localhost/… sous Windows).
@@ -74,6 +76,13 @@ pub fn run() {
             updater::update_install,
             touch::cursor_restore,
             touch::touch_guard,
+            soundboard::sounds_add,
+            soundboard::sounds_remove,
+            soundboard::sb_play,
+            soundboard::sb_stop_all,
+            soundboard::sb_status,
+            soundboard::sb_configure,
+            soundboard::sb_devices,
             user_widgets::user_widgets,
             user_widgets::create_user_widget,
             studio::open_studio,
@@ -110,6 +119,7 @@ pub fn run() {
             clipboard::start();
             discord::start(app.handle().clone());
             updater::start(app.handle().clone());
+            soundboard::start(app.handle());
             let preferred = config::read(app.handle())
                 .and_then(|c| c.pointer("/display/monitor").and_then(|m| m.as_str()).map(str::to_owned));
             if let Err(e) = display::place_on_edge(&window, preferred.as_deref()) {
@@ -137,6 +147,7 @@ pub fn run() {
         .run(|_app, event| {
             if let tauri::RunEvent::Exit = event {
                 taskbar::restore();
+                soundboard::shutdown();
             }
         });
 }

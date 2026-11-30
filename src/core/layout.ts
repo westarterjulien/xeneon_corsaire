@@ -25,6 +25,8 @@ export interface Page {
   name: string;
   widgets: WidgetInstance[];
   auto?: PageAuto;
+  /** Page créée par « Stream Deck » (Studio → Soundboard). */
+  kind?: "streamdeck";
 }
 
 export interface NightMode {
@@ -41,6 +43,74 @@ export interface NightMode {
   backlightLevel: number;
 }
 
+/** Son de la soundboard : fichier copié dans le dossier de l'appli. */
+export interface SoundDef {
+  id: string;
+  name: string;
+  /** Nom du fichier dans le dossier des sons (géré par l'appli). */
+  file: string;
+  /** 0 à 1,5 (1 = volume d'origine). */
+  volume: number;
+  /** Passage à jouer, en secondes (end = 0 : jusqu'à la fin). */
+  start: number;
+  end: number;
+  duration: number;
+}
+
+export interface SoundboardConfig {
+  enabled: boolean;
+  /** Micros par ordre de préférence (identifiants Windows). */
+  mics: string[];
+  /** Sortie du retour casque (null : sortie par défaut). */
+  monitor: string | null;
+  /** Volume des sons dans ton casque, 0 à 1. */
+  monitorVolume: number;
+  /** Volume des sons dans l'appel, 0 à 1. */
+  callVolume: number;
+  /** « CABLE Output » devient le micro par défaut de Windows tant qu'Edge Studio tourne. */
+  switchDefault: boolean;
+  sounds: SoundDef[];
+}
+
+export const defaultSoundboard = (): SoundboardConfig => ({
+  enabled: false,
+  mics: [],
+  monitor: null,
+  monitorVolume: 0.6,
+  callVolume: 0.8,
+  switchDefault: true,
+  sounds: [],
+});
+
+const clamp01 = (v: unknown, d: number, max = 1) => (typeof v === "number" && isFinite(v) ? Math.max(0, Math.min(max, v)) : d);
+
+function sanitizeSoundboard(raw: unknown): SoundboardConfig {
+  const base = defaultSoundboard();
+  if (!raw || typeof raw !== "object") return base;
+  const r = raw as Partial<SoundboardConfig>;
+  return {
+    enabled: !!r.enabled,
+    mics: Array.isArray(r.mics) ? r.mics.filter((m) => typeof m === "string") : [],
+    monitor: typeof r.monitor === "string" ? r.monitor : null,
+    monitorVolume: clamp01(r.monitorVolume, base.monitorVolume),
+    callVolume: clamp01(r.callVolume, base.callVolume),
+    switchDefault: r.switchDefault !== false,
+    sounds: Array.isArray(r.sounds)
+      ? r.sounds
+          .filter((s) => s && typeof s.id === "string" && typeof s.file === "string")
+          .map((s) => ({
+            id: s.id,
+            name: String(s.name ?? "Son"),
+            file: s.file,
+            volume: clamp01(s.volume, 1, 1.5),
+            start: Math.max(0, Number(s.start) || 0),
+            end: Math.max(0, Number(s.end) || 0),
+            duration: Math.max(0, Number(s.duration) || 0),
+          }))
+      : [],
+  };
+}
+
 export interface AppConfig {
   version: 1;
   theme: { accent: string; background: string };
@@ -55,6 +125,8 @@ export interface AppConfig {
   night: NightMode;
   /** Mise à jour automatique depuis les Releases GitHub. */
   updates: { auto: boolean };
+  /** Sons joués dans les appels (micro virtuel VB-CABLE). */
+  soundboard: SoundboardConfig;
   pages: Page[];
 }
 
@@ -97,6 +169,7 @@ export function defaultConfig(): AppConfig {
     display: { monitor: null, hideTaskbar: true, keepFocus: true, softDim: 0 },
     night: { enabled: false, from: "23:00", to: "07:00", mode: "clock", level: 75, backlight: false, backlightLevel: 10 },
     updates: { auto: true },
+    soundboard: defaultSoundboard(),
     pages: [
       {
         id: uid(),
@@ -132,6 +205,7 @@ export function sanitizeConfig(raw: unknown): AppConfig {
         id: p.id || uid(),
         name: p.name || "Page",
         widgets: (p.widgets ?? []).filter((w) => fitsGrid(w)).map((w) => ({ ...w, settings: w.settings ?? {} })),
+        ...(p.kind === "streamdeck" ? { kind: "streamdeck" as const } : {}),
         ...(p.auto ? { auto: { apps: Array.isArray(p.auto.apps) ? p.auto.apps.map(String) : [], fullscreen: !!p.auto.fullscreen } } : {}),
       }))
     : base.pages;
@@ -145,6 +219,7 @@ export function sanitizeConfig(raw: unknown): AppConfig {
     display: { ...base.display, ...(c.display ?? {}), softDim: clampDim((c.display as { softDim?: unknown } | undefined)?.softDim) },
     night: { ...base.night, ...(c.night ?? {}) },
     updates: { auto: c.updates?.auto !== false },
+    soundboard: sanitizeSoundboard(c.soundboard),
     pages,
   };
 }

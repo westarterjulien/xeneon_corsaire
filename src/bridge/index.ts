@@ -155,6 +155,46 @@ export interface MonitorInfo {
   isEdge: boolean;
 }
 
+// ---------- Soundboard ----------
+export interface SbDevice {
+  id: string;
+  name: string;
+  isCable: boolean;
+  isDefault: boolean;
+}
+export interface SbDevices {
+  inputs: SbDevice[];
+  outputs: SbDevice[];
+  /** Vrai micro par défaut avant la bascule vers « CABLE Output ». */
+  previousDefault: string | null;
+}
+export interface SbStatus {
+  running: boolean;
+  /** VB-CABLE installé. */
+  cable: boolean;
+  mic: string | null;
+  micId: string | null;
+  monitor: string | null;
+  defaultSwitched: boolean;
+  error: string | null;
+  playing: { id: string; pos: number; len: number }[];
+}
+export interface SoundFile {
+  id: string;
+  name: string;
+  file: string;
+  duration: number;
+}
+/** Réglages envoyés au moteur audio (config.soundboard). */
+export interface SbSettings {
+  enabled: boolean;
+  mics: string[];
+  monitor: string | null;
+  monitorVolume: number;
+  callVolume: number;
+  switchDefault: boolean;
+}
+
 /** État de la mise à jour automatique (Releases GitHub). */
 export interface UpdateStatus {
   /** Build installée ; null pour une version de développement. */
@@ -277,6 +317,38 @@ const mockClips: Clip[] = [
   { id: 1, text: "SELECT * FROM commandes WHERE statut = 'en_attente';", at: Date.now() - 3_600_000 },
 ];
 let mockPresence = "Available";
+// Soundboard simulée : micros fictifs et lecture minutée (pour voir les progressions).
+const mockSbDevices: SbDevices = {
+  inputs: [
+    { id: "mic-casque", name: "Micro (PRO X Wireless)", isCable: false, isDefault: false },
+    { id: "mic-shure", name: "Microphone (Shure MV7)", isCable: false, isDefault: false },
+    { id: "cable-out", name: "CABLE Output (VB-Audio Virtual Cable)", isCable: true, isDefault: true },
+  ],
+  outputs: [
+    { id: "out-casque", name: "Casque (PRO X Wireless)", isCable: false, isDefault: true },
+    { id: "out-hp", name: "Haut-parleurs (Realtek Audio)", isCable: false, isDefault: false },
+    { id: "cable-in", name: "CABLE Input (VB-Audio Virtual Cable)", isCable: true, isDefault: false },
+  ],
+  previousDefault: "mic-casque",
+};
+let mockSb: SbSettings = { enabled: false, mics: [], monitor: null, monitorVolume: 0.6, callVolume: 0.8, switchDefault: true };
+const mockPlaying = new Map<string, { at: number; len: number }>();
+const mockSbStatus = (): SbStatus => {
+  const now = Date.now();
+  for (const [id, p] of mockPlaying) if (now - p.at > p.len * 1000) mockPlaying.delete(id);
+  const micId = mockSb.mics.find((m) => mockSbDevices.inputs.some((d) => d.id === m && !d.isCable)) ?? "mic-casque";
+  return {
+    running: mockSb.enabled,
+    cable: true,
+    mic: mockSb.enabled ? mockSbDevices.inputs.find((d) => d.id === micId)?.name ?? null : null,
+    micId: mockSb.enabled ? micId : null,
+    monitor: "Casque (PRO X Wireless)",
+    defaultSwitched: mockSb.enabled && mockSb.switchDefault,
+    error: null,
+    playing: [...mockPlaying].map(([id, p]) => ({ id, pos: (now - p.at) / 1000, len: p.len })),
+  };
+};
+
 let mockChecked: number | null = null;
 const mockUpdate = (checkedAt?: number): UpdateStatus => {
   if (checkedAt) mockChecked = checkedAt;
@@ -524,6 +596,41 @@ export const bridge = {
 
   /** Ouvre (ou ramène au premier plan) la fenêtre Studio. */
   openStudio: (): Promise<void> => call("open_studio"),
+
+  // ---------- Soundboard ----------
+  sbStatus: (): Promise<SbStatus> => (isTauri ? call("sb_status") : Promise.resolve(mockSbStatus())),
+  sbDevices: (): Promise<SbDevices> => (isTauri ? call("sb_devices") : Promise.resolve(structuredClone(mockSbDevices))),
+  sbConfigure: async (settings: SbSettings): Promise<void> => {
+    if (isTauri) return call("sb_configure", { settings });
+    mockSb = { ...settings };
+  },
+  /** Lance le son, ou l'arrête s'il joue déjà ; renvoie vrai s'il joue. `toCall` : faux pour l'écouter seul. */
+  sbPlay: async (s: { id: string; file: string; volume: number; start: number; end: number; duration: number }, toCall = true): Promise<boolean> => {
+    if (isTauri) return call("sb_play", { id: s.id, file: s.file, volume: s.volume, start: s.start, end: s.end, toCall });
+    if (!mockSb.enabled) throw new Error("soundboard désactivée (Studio → Soundboard)");
+    if (mockPlaying.delete(s.id)) return false;
+    const len = (s.end > 0 ? s.end : s.duration || 3) - s.start;
+    mockPlaying.set(s.id, { at: Date.now(), len: Math.max(0.5, len) });
+    return true;
+  },
+  sbStopAll: async (): Promise<void> => {
+    if (isTauri) return call("sb_stop_all");
+    mockPlaying.clear();
+  },
+  /** Ouvre l'explorateur ; les sons choisis sont copiés dans le dossier de l'appli. */
+  soundsAdd: async (): Promise<SoundFile[]> => {
+    if (isTauri) return call("sounds_add");
+    const n = Math.floor(Math.random() * 1000);
+    return [{ id: `sim${n}`, name: `Son de test ${n}`, file: `sim${n}.mp3`, duration: 2 + (n % 5) }];
+  },
+  /** Supprime le fichier du dossier de l'appli. */
+  soundsRemove: (id: string, file: string): Promise<void> => (isTauri ? call("sounds_remove", { id, file }) : Promise.resolve(void mockPlaying.delete(id))),
+  /** Micro choisi dans Windows pendant que la soundboard tourne (à mettre en tête des préférences). */
+  onSoundboardMic: async (cb: (id: string) => void): Promise<() => void> => {
+    if (!isTauri) return () => {};
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<string>("soundboard-mic", (e) => cb(e.payload));
+  },
 
   // ---------- Mise à jour automatique ----------
   updateStatus: (): Promise<UpdateStatus> => (isTauri ? call("update_status") : Promise.resolve(mockUpdate())),

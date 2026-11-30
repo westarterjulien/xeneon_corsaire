@@ -13,6 +13,7 @@ import { ThemeContext } from "./sdk/theme";
 import { useUserWidgetsLoader } from "./core/userWidgets";
 import { PageContext } from "./sdk/page";
 import { edgeScreen, setScreenBrightness, SoftDimContext } from "./sdk/brightness";
+import { SoundboardContext, useSoundboardApi, useSoundboardEngine } from "./sdk/soundboard";
 
 /** Luminosité de l'Edge avant le mode nuit, à restaurer (gardée aussi si l'appli est fermée pendant la nuit). */
 const NIGHT_KEY = "edge-studio:night-brightness";
@@ -208,6 +209,10 @@ export default function App() {
     };
   }, [keepFocus]);
 
+  // Soundboard : réglages transmis au moteur audio (seulement depuis l'Edge, toujours ouvert).
+  useSoundboardEngine(config, setConfig);
+  const soundboardApi = useSoundboardApi(config, setConfig);
+
   // Voile logiciel permanent (Edge sans DDC/CI).
   const softDim = config?.display.softDim ?? 0;
   const softApi = useMemo(
@@ -232,6 +237,7 @@ export default function App() {
     <ThemeContext.Provider value={theme}>
     <PageContext.Provider value={pageApi}>
     <SoftDimContext.Provider value={softApi}>
+    <SoundboardContext.Provider value={soundboardApi}>
       <div className="app" style={style} onPointerDown={onPointerDown} onPointerUp={onPointerUp}>
         <div className="pages" style={{ transform: `translateX(-${pageIndex * 100}%)` }}>
           {config.pages.map((p, i) => (
@@ -315,6 +321,7 @@ export default function App() {
           </div>
         )}
       </div>
+    </SoundboardContext.Provider>
     </SoftDimContext.Provider>
     </PageContext.Provider>
     </ThemeContext.Provider>

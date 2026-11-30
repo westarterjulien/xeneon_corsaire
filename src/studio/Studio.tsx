@@ -12,6 +12,8 @@ import { PageContext } from "../sdk/page";
 import { isUserWidget, useRegistryVersion, useUserWidgetsInfo, widgetRegistry } from "../sdk/registry";
 import { ThemeContext } from "../sdk/theme";
 import { SoftDimContext } from "../sdk/brightness";
+import { SoundboardContext, useSoundboardApi } from "../sdk/soundboard";
+import { SoundboardPanel } from "./SoundboardPanel";
 import type { WidgetDefinition } from "../sdk/types";
 
 // ---------- Catégories de la bibliothèque ----------
@@ -58,7 +60,7 @@ function Card({ title, action, children }: { title?: ReactNode; action?: ReactNo
   );
 }
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", k);
@@ -66,7 +68,7 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   }, [onClose]);
   return (
     <div className="sx-modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="sx-modal" role="dialog" aria-label={title}>
+      <div className={`sx-modal ${wide ? "sx-modal-wide" : ""}`} role="dialog" aria-label={title}>
         <header className="sx-modal-head">
           <h2>{title}</h2>
           <button className="sx-icon-btn" onClick={onClose} aria-label="Fermer"><Icon name="close" /></button>
@@ -383,6 +385,9 @@ export default function Studio() {
     [softDim, setConfig],
   );
 
+  const soundboardApi = useSoundboardApi(config, setConfig);
+  const [soundboardOpen, setSoundboardOpen] = useState(false);
+
   // Suppr. retire le widget sélectionné, Échap désélectionne (hors champs de saisie).
   const selRef = useRef<{ selected: string | null; remove: () => void }>({ selected: null, remove: () => {} });
   useEffect(() => {
@@ -466,6 +471,7 @@ export default function Studio() {
     <ThemeContext.Provider value={theme}>
       <PageContext.Provider value={pageApi}>
       <SoftDimContext.Provider value={softApi}>
+      <SoundboardContext.Provider value={soundboardApi}>
         <div className="sx" style={{ "--accent": theme.accent, "--bg": theme.background } as CSSProperties}>
           {/* ---------- Barre du haut ---------- */}
           <header className="sx-top">
@@ -481,6 +487,7 @@ export default function Studio() {
               <span className="sx-status-dot" />
               {synced ? "Edge connecté" : "Enregistré automatiquement"}
             </span>
+            <button className="sx-btn" onClick={() => setSoundboardOpen(true)}><Icon name="music" /> Soundboard</button>
             <button className="sx-btn" onClick={() => setAppearance(true)}><Icon name="sliders" /> Apparence</button>
           </header>
 
@@ -624,6 +631,18 @@ export default function Studio() {
             )}
           </aside>
 
+          {soundboardOpen && (
+            <Modal title="Soundboard" wide onClose={() => setSoundboardOpen(false)}>
+              <SoundboardPanel
+                config={config}
+                setConfig={setConfig}
+                onShowPage={(i) => {
+                  goTo(i);
+                  setSoundboardOpen(false);
+                }}
+              />
+            </Modal>
+          )}
           {appearance && (
             <Modal title="Apparence et écran" onClose={() => setAppearance(false)}>
               <AppearanceForm config={config} onChange={setConfig} />
@@ -631,6 +650,7 @@ export default function Studio() {
           )}
           {notice && <div className="sx-toast">{notice}</div>}
         </div>
+      </SoundboardContext.Provider>
       </SoftDimContext.Provider>
       </PageContext.Provider>
     </ThemeContext.Provider>
