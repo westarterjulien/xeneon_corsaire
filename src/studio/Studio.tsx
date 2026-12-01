@@ -12,7 +12,7 @@ import { PageContext } from "../sdk/page";
 import { isUserWidget, useRegistryVersion, useUserWidgetsInfo, widgetRegistry } from "../sdk/registry";
 import { ThemeContext } from "../sdk/theme";
 import { SoftDimContext } from "../sdk/brightness";
-import { SoundboardContext, useSoundboardApi } from "../sdk/soundboard";
+import { SoundboardContext, useSoundboardApi, useSoundboardEngine } from "../sdk/soundboard";
 import { SoundboardPanel } from "./SoundboardPanel";
 import type { WidgetDefinition } from "../sdk/types";
 
@@ -386,6 +386,7 @@ export default function Studio() {
   );
 
   const soundboardApi = useSoundboardApi(config, setConfig);
+  useSoundboardEngine(config, setConfig, !isTauri);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
 
   // Suppr. retire le widget sélectionné, Échap désélectionne (hors champs de saisie).

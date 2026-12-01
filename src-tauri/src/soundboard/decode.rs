@@ -88,9 +88,9 @@ fn decode(path: &Path) -> Result<Vec<f32>, String> {
             Err(e) => return Err(format!("décodage impossible : {e}")),
         };
         let spec = *decoded.spec();
-        let needed = decoded.capacity() as u64;
-        if buf.as_ref().is_none_or(|b| b.capacity() < needed as usize) {
-            buf = Some(SampleBuffer::<f32>::new(needed, spec));
+        let frames = decoded.capacity();
+        if buf.as_ref().is_none_or(|b| b.capacity() < frames * spec.channels.count()) {
+            buf = Some(SampleBuffer::<f32>::new(frames as u64, spec));
         }
         let Some(sb) = buf.as_mut() else { continue };
         sb.copy_interleaved_ref(decoded);

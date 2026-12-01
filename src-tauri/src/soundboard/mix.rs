@@ -7,6 +7,11 @@ use std::sync::Arc;
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
 
+/// WASAPI refuse toute écriture dépassant la place disponible, même si la cible de latence est supérieure.
+pub fn output_space(capacity: u32, padding: u32, target: u32) -> usize {
+    capacity.min(target).saturating_sub(padding) as usize
+}
+
 /// Un son en cours de lecture.
 pub struct Voice {
     /// Identifiant du son (touche) : un second appui l'arrête.
@@ -60,6 +65,14 @@ pub fn mix_voices(voices: &mut Vec<Voice>, frames: usize, call: &mut [f32], moni
     voices.retain(|v| !v.done());
 }
 
+/// Volume des clips indépendant du vrai micro. La crête est celle du mélange limité.
+pub fn finish_call(call: &mut [f32], clip_gain: f32, mic: &mut Ring, limiter: &mut Limiter) -> f32 {
+    for s in call.iter_mut() { *s *= clip_gain; }
+    mic.add_into(call, 1.0);
+    limiter.process(call);
+    call.iter().fold(0.0, |peak, s| peak.max(s.abs()))
+}
+
 /// Limiteur : attaque immédiate, relâchement doux ; évite la saturation quand voix et sons s'additionnent.
 pub struct Limiter {
     env: f32,
@@ -106,6 +119,20 @@ impl Ring {
 
     pub fn push(&mut self, s: &[f32]) {
         self.buf.extend(s.iter().copied());
+        self.trim();
+    }
+
+    pub fn push_mono(&mut self, s: &[f32]) {
+        self.buf.extend(s.iter().flat_map(|&v| [v, v]));
+        self.trim();
+    }
+
+    pub fn push_silence(&mut self, frames: usize) {
+        self.buf.resize(self.buf.len() + frames * CHANNELS, 0.0);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
         if self.buf.len() > self.max {
             let extra = (self.buf.len() - self.max) / CHANNELS * CHANNELS;
             self.buf.drain(..extra);
@@ -124,6 +151,10 @@ impl Ring {
 
     pub fn frames(&self) -> usize {
         self.buf.len() / CHANNELS
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
     }
 }
 
@@ -188,5 +219,34 @@ mod tests {
         r.add_into(&mut out, 0.5);
         assert_eq!(out[19], 0.5);
         assert_eq!(out[20], 0.0); // silence quand le tampon est vide
+    }
+
+    #[test]
+    fn small_output_buffers_and_mono_capture() {
+        assert_eq!(output_space(480, 120, 1440), 360);
+        assert_eq!(output_space(480, 480, 1440), 0);
+        assert_eq!(output_space(2400, 1300, 1440), 140);
+        let mut r = Ring::new(4);
+        r.push_mono(&[0.3, -0.5]);
+        r.push_silence(1);
+        let mut out = [0.0; 6];
+        r.add_into(&mut out, 1.0);
+        assert_eq!(out, [0.3, 0.3, -0.5, -0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn call_contains_voice_and_requested_clip_but_excludes_headphone_preview() {
+        let mut voices = vec![
+            Voice::new("appel".into(), tone(4, 0.4), 0.0, 0.0, 1.0, true),
+            Voice::new("casque".into(), tone(4, 0.6), 0.0, 0.0, 1.0, false),
+        ];
+        let (mut call, mut mon) = ([0.0; 8], [0.0; 8]);
+        let mut mic = Ring::new(4);
+        mic.push_mono(&[0.1; 4]);
+        mix_voices(&mut voices, 4, &mut call, &mut mon);
+        let peak = finish_call(&mut call, 0.5, &mut mic, &mut Limiter::default());
+        assert_eq!(mon, [1.0; 8]);
+        assert_eq!(call, [0.3; 8]);
+        assert_eq!(peak, 0.3);
     }
 }

@@ -172,6 +172,9 @@ export interface SbStatus {
   running: boolean;
   /** VB-CABLE installé. */
   cable: boolean;
+  callDevice: string | null;
+  /** Crête récente du mélange écrit avec succès sur la sortie WASAPI. */
+  callPeak: number;
   mic: string | null;
   micId: string | null;
   monitor: string | null;
@@ -332,17 +335,23 @@ const mockSbDevices: SbDevices = {
   previousDefault: "mic-casque",
 };
 let mockSb: SbSettings = { enabled: false, mics: [], monitor: null, monitorVolume: 0.6, callVolume: 0.8, switchDefault: true };
-const mockPlaying = new Map<string, { at: number; len: number }>();
+const mockPlaying = new Map<string, { at: number; len: number; toCall: boolean; volume: number }>();
 const mockSbStatus = (): SbStatus => {
   const now = Date.now();
   for (const [id, p] of mockPlaying) if (now - p.at > p.len * 1000) mockPlaying.delete(id);
   const micId = mockSb.mics.find((m) => mockSbDevices.inputs.some((d) => d.id === m && !d.isCable)) ?? "mic-casque";
+  let callPeak = 0;
+  for (const p of mockPlaying.values()) {
+    if (p.toCall) callPeak = Math.max(callPeak, p.volume * mockSb.callVolume * 0.6);
+  }
   return {
     running: mockSb.enabled,
     cable: true,
+    callDevice: mockSb.enabled ? mockSbDevices.inputs.find((d) => d.isCable)?.name ?? null : null,
+    callPeak: mockSb.enabled ? Math.min(1, callPeak) : 0,
     mic: mockSb.enabled ? mockSbDevices.inputs.find((d) => d.id === micId)?.name ?? null : null,
     micId: mockSb.enabled ? micId : null,
-    monitor: "Casque (PRO X Wireless)",
+    monitor: mockSb.enabled ? (mockSbDevices.outputs.find((d) => d.id === mockSb.monitor) ?? mockSbDevices.outputs[0]).name : null,
     defaultSwitched: mockSb.enabled && mockSb.switchDefault,
     error: null,
     playing: [...mockPlaying].map(([id, p]) => ({ id, pos: (now - p.at) / 1000, len: p.len })),
@@ -603,14 +612,18 @@ export const bridge = {
   sbConfigure: async (settings: SbSettings): Promise<void> => {
     if (isTauri) return call("sb_configure", { settings });
     mockSb = { ...settings };
+    if (!settings.enabled) mockPlaying.clear();
   },
   /** Lance le son, ou l'arrête s'il joue déjà ; renvoie vrai s'il joue. `toCall` : faux pour l'écouter seul. */
   sbPlay: async (s: { id: string; file: string; volume: number; start: number; end: number; duration: number }, toCall = true): Promise<boolean> => {
     if (isTauri) return call("sb_play", { id: s.id, file: s.file, volume: s.volume, start: s.start, end: s.end, toCall });
     if (!mockSb.enabled) throw new Error("soundboard désactivée (Studio → Soundboard)");
-    if (mockPlaying.delete(s.id)) return false;
+    if (mockPlaying.get(s.id)?.toCall === toCall) {
+      mockPlaying.delete(s.id);
+      return false;
+    }
     const len = (s.end > 0 ? s.end : s.duration || 3) - s.start;
-    mockPlaying.set(s.id, { at: Date.now(), len: Math.max(0.5, len) });
+    mockPlaying.set(s.id, { at: Date.now(), len: Math.max(0.5, len), toCall, volume: s.volume });
     return true;
   },
   sbStopAll: async (): Promise<void> => {

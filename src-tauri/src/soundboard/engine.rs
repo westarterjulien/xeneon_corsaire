@@ -4,48 +4,58 @@
 //! limiteur) ; écriture du retour casque (sons seuls). Toutes les 2 s : micro préféré branché ?
 //! micro par défaut de Windows changé par l'utilisateur ? VB-CABLE présent ?
 
-use super::devices::{self, CAPTURE, RENDER};
-use super::mix::{mix_voices, Limiter, Ring, CHANNELS, RATE};
-use super::{emit_mic_chosen, load_persisted, lock, save_persisted, Settings};
+use super::defaults::Persisted;
+use super::devices::{self, Device, CAPTURE, RENDER};
+use super::mix::{finish_call, mix_voices, output_space, Limiter, Ring, CHANNELS, RATE};
+use super::{emit_mic_chosen, load_persisted, lock, save_persisted, Settings, Status};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::{
-    IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
+    IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
 };
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
-use windows::Win32::System::Com::{CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
 
 /// Données gardées en avance dans les sorties : faible latence, sans trous si le fil prend un peu de retard.
 const TARGET_FRAMES: u32 = RATE * 30 / 1000;
 /// En dessous, la sortie va manquer de données : on complète par du silence.
 const LOW_FRAMES: u32 = RATE * 6 / 1000;
 
-pub fn com() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+pub struct ComApartment(bool);
+
+pub fn com() -> ComApartment {
+    ComApartment(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 { unsafe { CoUninitialize() } }
     }
 }
 
-fn format() -> WAVEFORMATEX {
+fn format(channels: u16) -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
-        nChannels: CHANNELS as u16,
+        nChannels: channels,
         nSamplesPerSec: RATE,
-        nAvgBytesPerSec: RATE * CHANNELS as u32 * 4,
-        nBlockAlign: (CHANNELS * 4) as u16,
+        nAvgBytesPerSec: RATE * u32::from(channels) * 4,
+        nBlockAlign: channels * 4,
         wBitsPerSample: 32,
         cbSize: 0,
     }
 }
 
 fn err(e: windows::core::Error) -> String {
-    e.message().to_string()
+    format!("{} (0x{:08X})", e.message(), e.code().0 as u32)
 }
 
-fn client(dev: &IMMDevice, capture: bool) -> Result<IAudioClient, String> {
+fn client(dev: &IMMDevice, capture: bool, channels: u16) -> Result<IAudioClient, String> {
     unsafe {
         let c: IAudioClient = dev.Activate(CLSCTX_ALL, None).map_err(err)?;
-        let fmt = format();
+        let fmt = format(channels);
         // Windows convertit vers / depuis le format de l'appareil (fréquence, nombre de canaux).
         let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         let buffer = if capture { 1_000_000 } else { 500_000 }; // 100 ms / 50 ms, en unités de 100 ns
@@ -63,7 +73,7 @@ struct Output {
 impl Output {
     fn open(dev: &IMMDevice) -> Result<Output, String> {
         unsafe {
-            let client = client(dev, false)?;
+            let client = client(dev, false, CHANNELS as u16)?;
             let size = client.GetBufferSize().map_err(err)?;
             let render: IAudioRenderClient = client.GetService().map_err(err)?;
             client.Start().map_err(err)?;
@@ -99,15 +109,19 @@ impl Drop for Output {
 struct Input {
     client: IAudioClient,
     capture: IAudioCaptureClient,
+    channels: usize,
 }
 
 impl Input {
     fn open(dev: &IMMDevice) -> Result<Input, String> {
         unsafe {
-            let client = client(dev, true)?;
+            let (client, channels) = match client(dev, true, CHANNELS as u16) {
+                Ok(c) => (c, CHANNELS),
+                Err(_) => (client(dev, true, 1)?, 1),
+            };
             let capture: IAudioCaptureClient = client.GetService().map_err(err)?;
             client.Start().map_err(err)?;
-            Ok(Input { client, capture })
+            Ok(Input { client, capture, channels })
         }
     }
 
@@ -120,11 +134,11 @@ impl Input {
                 }
                 let (mut p, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
                 self.capture.GetBuffer(&mut p, &mut frames, &mut flags, None, None)?;
-                let n = frames as usize * CHANNELS;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null() {
-                    ring.push(&vec![0.0; n]);
+                    ring.push_silence(frames as usize);
                 } else {
-                    ring.push(std::slice::from_raw_parts(p as *const f32, n));
+                    let samples = std::slice::from_raw_parts(p as *const f32, frames as usize * self.channels);
+                    if self.channels == 1 { ring.push_mono(samples) } else { ring.push(samples) }
                 }
                 self.capture.ReleaseBuffer(frames)?;
             }
@@ -140,315 +154,298 @@ impl Drop for Input {
     }
 }
 
-/// Flux ouverts pour une configuration donnée.
+/// Chaque périphérique se reconnecte indépendamment. La perte du casque ne coupe pas l'appel.
+struct Endpoint<T> {
+    device: Option<Device>,
+    stream: Option<T>,
+    error: Option<String>,
+}
+
+impl<T> Endpoint<T> {
+    fn new() -> Self {
+        Self { device: None, stream: None, error: None }
+    }
+
+    fn connect(&mut self, device: Option<&Device>, open: fn(&IMMDevice) -> Result<T, String>) -> bool {
+        let same = self.device.as_ref().map(|d| &d.id) == device.map(|d| &d.id);
+        if same && (self.stream.is_some() || device.is_none()) { return false; }
+        self.stream = None;
+        self.device = device.cloned();
+        self.error = None;
+        if let Some(d) = device {
+            match devices::open(&d.id).and_then(|dev| open(&dev)) {
+                Ok(stream) => self.stream = Some(stream),
+                Err(e) => self.error = Some(format!("{} — {e}", d.name)),
+            }
+        }
+        true
+    }
+
+    fn fail(&mut self, e: windows::core::Error) {
+        self.stream = None;
+        self.error = Some(format!("{} — {}", self.device.as_ref().map_or("Périphérique", |d| d.name.as_str()), err(e)));
+    }
+
+    fn active(&self) -> Option<&Device> {
+        self.stream.as_ref().and(self.device.as_ref())
+    }
+}
+
 struct Streams {
-    mic: Option<Input>,
-    mic_id: Option<String>,
-    cable: Option<Output>,
-    monitor: Option<Output>,
+    mic: Endpoint<Input>,
+    cable: Endpoint<Output>,
+    monitor: Endpoint<Output>,
     mic_ring: Ring,
     mon_ring: Ring,
     limiter: Limiter,
     call: Vec<f32>,
     mon: Vec<f32>,
+    wrote_call: bool,
+    peak: f32,
+    peak_at: Instant,
 }
 
 impl Streams {
-    fn open(settings: &Settings, mic_id: Option<String>, cable_id: Option<&str>) -> Result<(Streams, Option<String>, Option<String>), String> {
-        let cable = match cable_id {
-            Some(id) => Some(Output::open(&devices::open(id)?)?),
-            None => None,
-        };
-        let mon_dev = match &settings.monitor {
-            Some(id) => devices::open(id).or_else(|_| devices::open_default(RENDER)),
-            None => devices::open_default(RENDER),
-        }?;
-        let monitor = Output::open(&mon_dev).ok();
-        let monitor_name = devices::list(RENDER).into_iter().find(|d| Some(&d.id) == mon_id(&mon_dev).as_ref()).map(|d| d.name);
-        // Le micro n'a de sens qu'avec VB-CABLE (sinon personne ne l'entendrait).
-        let (mic, mic_name) = match (&mic_id, cable.is_some()) {
-            (Some(id), true) => {
-                let name = devices::list(CAPTURE).into_iter().find(|d| &d.id == id).map(|d| d.name);
-                (Some(Input::open(&devices::open(id)?)?), name)
-            }
-            _ => (None, None),
-        };
-        if cable.is_none() && monitor.is_none() {
-            return Err("aucune sortie audio disponible".into());
-        }
-        let s = Streams {
-            mic,
-            mic_id,
-            cable,
-            monitor,
+    fn new() -> Self {
+        Self {
+            mic: Endpoint::new(), cable: Endpoint::new(), monitor: Endpoint::new(),
             mic_ring: Ring::new((RATE / 1000 * 80) as usize),
             mon_ring: Ring::new((RATE / 1000 * 120) as usize),
             limiter: Limiter::default(),
-            call: vec![0.0; 8192 * CHANNELS],
-            mon: vec![0.0; 8192 * CHANNELS],
-        };
-        Ok((s, mic_name, monitor_name))
+            call: vec![0.0; 8192 * CHANNELS], mon: vec![0.0; 8192 * CHANNELS],
+            wrote_call: false, peak: 0.0, peak_at: Instant::now(),
+        }
     }
 
-    /// Un tour de mélange. Erreur : appareil débranché ou invalidé, les flux sont à rouvrir.
-    fn cycle(&mut self, settings: &Settings) -> windows::core::Result<()> {
-        if let Some(m) = &self.mic {
-            m.read_into(&mut self.mic_ring)?;
+    fn connect(&mut self, mic: Option<&Device>, cable: Option<&Device>, monitor: Option<&Device>) {
+        if self.cable.connect(cable, Output::open) {
+            self.wrote_call = false;
+            self.peak = 0.0;
+            self.limiter = Limiter::default();
+            self.mic_ring.clear();
+            self.mon_ring.clear();
         }
-        if let Some(cable) = &self.cable {
-            let padding = cable.padding()?;
-            let space = TARGET_FRAMES.saturating_sub(padding).min(cable.size - padding.min(cable.size)) as usize;
-            // Rythme dicté par le micro (pas de trous dans la voix) ; silence seulement si la sortie va manquer.
-            let mut n = if self.mic.is_some() { space.min(self.mic_ring.frames()) } else { space };
-            if padding < LOW_FRAMES {
-                n = space;
-            }
-            let n = n.min(self.call.len() / CHANNELS);
-            if n > 0 {
-                let len = n * CHANNELS;
-                {
-                    let mut g = lock();
-                    mix_voices(&mut g.voices, n, &mut self.call, &mut self.mon);
-                }
-                for s in &mut self.call[..len] {
-                    *s *= settings.call_volume;
-                }
-                self.mic_ring.add_into(&mut self.call[..len], 1.0);
-                self.limiter.process(&mut self.call[..len]);
-                cable.write(&self.call[..len])?;
-                for s in &mut self.mon[..len] {
-                    *s *= settings.monitor_volume;
-                }
-                self.mon_ring.push(&self.mon[..len]);
-            }
+        if self.mic.connect(mic.filter(|_| self.cable.stream.is_some()), Input::open) {
+            self.mic_ring.clear();
         }
-        if let Some(monitor) = &self.monitor {
-            let padding = monitor.padding()?;
-            let space = (TARGET_FRAMES.saturating_sub(padding) as usize).min(self.mon.len() / CHANNELS);
-            if space > 0 {
-                let len = space * CHANNELS;
-                if self.cable.is_some() {
-                    // Le câble mène la danse : le casque rejoue ce qui a été mélangé.
-                    let n = if padding < LOW_FRAMES { space } else { space.min(self.mon_ring.frames()) };
-                    if n > 0 {
-                        self.mon[..n * CHANNELS].fill(0.0);
-                        self.mon_ring.add_into(&mut self.mon[..n * CHANNELS], 1.0);
-                        monitor.write(&self.mon[..n * CHANNELS])?;
-                    }
-                } else {
-                    // Sans VB-CABLE : les sons ne sont joués que dans le casque.
-                    {
-                        let mut g = lock();
-                        mix_voices(&mut g.voices, space, &mut self.call, &mut self.mon);
-                    }
-                    for s in &mut self.mon[..len] {
-                        *s *= settings.monitor_volume;
-                    }
-                    self.limiter.process(&mut self.mon[..len]);
-                    monitor.write(&self.mon[..len])?;
-                }
-            }
+        if self.monitor.connect(monitor, Output::open) { self.mon_ring.clear(); }
+    }
+
+    fn write_call(&mut self, settings: &Settings) -> windows::core::Result<()> {
+        let Some(cable) = &self.cable.stream else { return Ok(()) };
+        let padding = cable.padding()?;
+        let space = output_space(cable.size, padding, TARGET_FRAMES).min(self.call.len() / CHANNELS);
+        let n = if self.mic.stream.is_some() && padding >= LOW_FRAMES { space.min(self.mic_ring.frames()) } else { space };
+        if n == 0 { return Ok(()) }
+        let len = n * CHANNELS;
+        mix_voices(&mut lock().voices, n, &mut self.call, &mut self.mon);
+        let peak = finish_call(&mut self.call[..len], settings.call_volume, &mut self.mic_ring, &mut self.limiter);
+        cable.write(&self.call[..len])?;
+        self.wrote_call = true;
+        if peak >= self.peak || self.peak_at.elapsed() >= Duration::from_millis(400) {
+            self.peak = peak;
+            self.peak_at = Instant::now();
+        }
+        if self.monitor.stream.is_some() {
+            for s in &mut self.mon[..len] { *s *= settings.monitor_volume; }
+            self.mon_ring.push(&self.mon[..len]);
         }
         Ok(())
     }
-}
 
-fn mon_id(d: &IMMDevice) -> Option<String> {
-    unsafe {
-        let p = d.GetId().ok()?;
-        let s = p.to_string().ok();
-        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const std::ffi::c_void));
-        s
+    fn write_monitor(&mut self, settings: &Settings) -> windows::core::Result<()> {
+        let Some(monitor) = &self.monitor.stream else { return Ok(()) };
+        let padding = monitor.padding()?;
+        let space = output_space(monitor.size, padding, TARGET_FRAMES).min(self.mon.len() / CHANNELS);
+        let n = if self.cable.stream.is_some() && padding >= LOW_FRAMES { space.min(self.mon_ring.frames()) } else { space };
+        if n == 0 { return Ok(()) }
+        let len = n * CHANNELS;
+        if self.cable.stream.is_some() {
+            self.mon[..len].fill(0.0);
+            self.mon_ring.add_into(&mut self.mon[..len], 1.0);
+        } else {
+            mix_voices(&mut lock().voices, n, &mut self.call, &mut self.mon);
+            for s in &mut self.mon[..len] { *s = (*s * settings.monitor_volume).clamp(-1.0, 1.0); }
+        }
+        monitor.write(&self.mon[..len])
     }
-}
 
-/// Micro à utiliser : le premier préféré branché, sinon l'ancien micro par défaut, sinon le premier trouvé.
-pub fn pick_mic(prefs: &[String], available: &[devices::Device], previous: Option<&str>) -> Option<String> {
-    let real: Vec<&devices::Device> = available.iter().filter(|d| !d.is_cable).collect();
-    prefs
-        .iter()
-        .find(|p| real.iter().any(|d| &d.id == *p))
-        .cloned()
-        .or_else(|| previous.filter(|p| real.iter().any(|d| d.id == *p)).map(str::to_owned))
-        .or_else(|| real.iter().find(|d| d.is_default).map(|d| d.id.clone()))
-        .or_else(|| real.first().map(|d| d.id.clone()))
-}
-
-/// Rétablit le vrai micro par défaut si nous l'avions remplacé par « CABLE Output ».
-pub fn restore_default() {
-    com();
-    let mut p = load_persisted();
-    if !p.switched {
-        return;
-    }
-    if let Some(prev) = &p.previous_default {
-        if devices::list(CAPTURE).iter().any(|d| &d.id == prev) {
-            if let Err(e) = devices::set_default(prev) {
-                eprintln!("[soundboard] rétablissement du micro : {e}");
+    /// Une première écriture ou la perte d'une route doit être publiée sans attendre le recensement suivant.
+    fn cycle(&mut self, settings: &Settings) -> bool {
+        let was_ready = self.wrote_call;
+        let mut failed = false;
+        if let Some(mic) = &self.mic.stream {
+            if let Err(e) = mic.read_into(&mut self.mic_ring) {
+                self.mic.fail(e);
+                self.mic_ring.clear();
+                failed = true;
             }
         }
+        if let Err(e) = self.write_call(settings) {
+            self.cable.fail(e);
+            self.wrote_call = false;
+            self.peak = 0.0;
+            let mut g = lock();
+            g.voices.retain(|v| !v.to_call);
+            g.pending.retain(|_, (_, call)| !*call);
+            failed = true;
+        }
+        if let Err(e) = self.write_monitor(settings) {
+            self.monitor.fail(e);
+            self.mon_ring.clear();
+            failed = true;
+        }
+        failed || was_ready != self.wrote_call
     }
-    p.switched = false;
-    save_persisted(&p);
-    lock().status.default_switched = false;
 }
 
-/// Micro par défaut de Windows : « CABLE Output » tant que la soundboard tourne ; un autre micro choisi
-/// dans Windows devient le micro utilisé (et « CABLE Output » est remis par défaut).
-fn manage_default(settings: &Settings, cable_capture: Option<&devices::Device>) {
-    let mut p = load_persisted();
-    let Some(cable) = cable_capture.filter(|_| settings.switch_default) else {
-        if p.switched {
-            restore_default();
-        }
-        return;
-    };
-    let current = devices::default_id(CAPTURE);
-    if current.as_deref() == Some(cable.id.as_str()) {
-        if !p.switched {
-            p.switched = true;
-            save_persisted(&p);
-        }
-        lock().status.default_switched = true;
-        return;
+/// Conserve les trois réglages d'origine avant de toucher à Windows. Après une erreur
+/// partielle, seuls les rôles encore attachés à notre câble seront restaurés.
+fn manage_default(state: &mut Persisted, inputs: &[Device], target: Option<&Device>) -> Result<bool, String> {
+    if target.is_none() && !state.switched { return Ok(false) }
+    let current = devices::capture_defaults()?;
+    let plan = state.plan(&current, inputs, target);
+    if plan.state != *state {
+        save_persisted(&plan.state).map_err(|e| format!("Sauvegarde des micros Windows impossible ({e})"))?;
+        *state = plan.state;
     }
-    if let Some(cur) = current {
-        // Déjà basculé auparavant : c'est l'utilisateur qui vient de choisir ce micro dans Windows.
-        if p.switched {
-            emit_mic_chosen(&cur);
-            let mut g = lock();
-            g.settings.mics.retain(|m| m != &cur);
-            g.settings.mics.insert(0, cur.clone());
+    let mut after = state.clone();
+    let mut errors = Vec::new();
+    for (role, id) in plan.writes.iter().enumerate() {
+        let Some(id) = id else { continue };
+        if let Err(e) = devices::set_default(role, id) {
+            errors.push(format!("Micro Windows ({}) — {e}", ["général", "multimédia", "communications"][role]));
         }
-        p.previous_default = Some(cur);
     }
-    match devices::set_default(&cable.id) {
-        Ok(()) => {
-            p.switched = true;
-            lock().status.default_switched = true;
+    let observed = if plan.writes.iter().any(Option::is_some) { devices::capture_defaults()? } else { current };
+    for (role, id) in plan.writes.iter().enumerate() {
+        let Some(id) = id else { continue };
+        let applied = observed[role].as_ref() == Some(id);
+        let still_physical = inputs.iter().any(|d| !d.is_cable && observed[role].as_ref() == Some(&d.id));
+        if (target.is_none() && applied) || (target.is_some() && !applied && still_physical) {
+            after.restored(role);
         }
-        Err(e) => lock().status.error = Some(format!("micro par défaut non modifié : {e}")),
     }
-    save_persisted(&p);
+    if after != *state {
+        save_persisted(&after)?;
+        *state = after;
+    }
+    if let Some(id) = plan.chosen_mic {
+        let mut g = lock();
+        if g.settings.mics.first() != Some(&id) {
+            g.settings.mics.retain(|m| m != &id);
+            g.settings.mics.insert(0, id.clone());
+            g.generation += 1;
+            drop(g);
+            emit_mic_chosen(&id);
+        }
+    }
+    if !errors.is_empty() { return Err(errors.join(" · ")) }
+    if target.is_none() && state.switched {
+        return Err("Restauration du micro en attente. Rebranche un micro physique dans Windows.".into());
+    }
+    let all_selected = target.is_some_and(|t| observed.iter().all(|id| id.as_ref() == Some(&t.id)));
+    if target.is_some() && !all_selected {
+        return Err("Le micro par défaut n’est pas confirmé pour tous les rôles Windows. Sélectionne l’entrée du câble dans Discord.".into());
+    }
+    Ok(all_selected)
 }
+
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 pub fn start() {
-    std::thread::Builder::new()
-        .name("soundboard".into())
-        .spawn(run)
-        .map(|_| ())
-        .unwrap_or_else(|e| eprintln!("[soundboard] {e}"));
+    match std::thread::Builder::new().name("soundboard".into()).spawn(run) {
+        Ok(handle) => *THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle),
+        Err(e) => lock().status.error = Some(format!("Démarrage du moteur audio impossible ({e})")),
+    }
+}
+
+pub fn shutdown() {
+    STOPPING.store(true, Ordering::Release);
+    if let Some(handle) = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = handle.join();
+    }
 }
 
 fn run() {
-    com();
-    unsafe {
-        // Minuterie à 1 ms : les tours de 3 ms sont tenus.
-        windows::Win32::Media::timeBeginPeriod(1);
-    }
-    let mut streams: Option<Streams> = None;
-    let mut opened_gen = u64::MAX;
-    let mut retry_at = Instant::now();
-    let mut housekeeping_at = Instant::now();
-    let mut wanted_mic: Option<String> = None;
-    let mut cable_ids: (Option<String>, Option<String>) = (None, None);
+    let _apartment = com();
+    unsafe { windows::Win32::Media::timeBeginPeriod(1); }
+    let mut streams = Streams::new();
+    let mut state = load_persisted();
+    let mut generation = u64::MAX;
+    let mut scan_at = Instant::now();
+    let mut enabled = false;
+    let mut inputs = Vec::new();
+    let mut capture = None;
+    let mut cable_detected = false;
 
-    loop {
-        let (settings, generation) = {
-            let g = lock();
-            (g.settings.clone(), g.generation)
-        };
-
+    while !STOPPING.load(Ordering::Acquire) {
+        let (settings, revision) = { let g = lock(); (g.settings.clone(), g.generation) };
         if !settings.enabled {
-            if streams.take().is_some() || lock().status.running {
+            if enabled {
+                streams = Streams::new();
                 let mut g = lock();
-                g.status.running = false;
+                g.status = Status::default();
                 g.voices.clear();
+                g.pending.clear();
+                scan_at = Instant::now();
+                enabled = false;
             }
-            if load_persisted().switched {
-                restore_default();
+            if state.switched && Instant::now() >= scan_at {
+                let restored = manage_default(&mut state, &devices::list(CAPTURE), None);
+                lock().status.error = restored.err();
+                scan_at = Instant::now() + Duration::from_secs(2);
             }
-            opened_gen = u64::MAX;
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(100));
             continue;
         }
 
-        // Toutes les 2 s : VB-CABLE, micro par défaut, micro préféré.
-        if Instant::now() >= housekeeping_at {
-            housekeeping_at = Instant::now() + Duration::from_secs(2);
-            let (render, capture) = devices::cable();
-            lock().status.cable = render.is_some() && capture.is_some();
-            manage_default(&settings, capture.as_ref());
-            let prefs = lock().settings.mics.clone();
-            let previous = load_persisted().previous_default;
-            let mic = pick_mic(&prefs, &devices::list(CAPTURE), previous.as_deref());
-            let ids = (render.map(|d| d.id), capture.map(|d| d.id));
-            if mic != wanted_mic || ids != cable_ids {
-                wanted_mic = mic;
-                cable_ids = ids;
-                streams = None; // rouvre avec le bon micro / la bonne sortie
+        let scan = !enabled || revision != generation || Instant::now() >= scan_at;
+        enabled = true;
+        if scan {
+            generation = revision;
+            scan_at = Instant::now() + Duration::from_secs(2);
+            inputs = devices::list(CAPTURE);
+            let outputs = devices::list(RENDER);
+            capture = devices::cable_endpoint(&inputs, "CABLE Output").cloned();
+            let render = devices::cable_endpoint(&outputs, "CABLE Input").filter(|_| capture.is_some());
+            cable_detected = render.is_some();
+            let mic = devices::pick_mic(&settings.mics, &inputs, state.previous_default.as_deref());
+            streams.connect(mic, render, devices::monitor(&outputs, settings.monitor.as_deref()));
+        }
+        let changed = streams.cycle(&settings);
+        if scan || changed {
+            // Le défaut Windows ne change qu'une fois le micro ouvert et le mélange écrit avec succès.
+            let auto = capture.as_ref().filter(|_| settings.switch_default && streams.wrote_call && streams.mic.active().is_some());
+            let switched = manage_default(&mut state, &inputs, auto);
+            let mut messages: Vec<String> = Vec::new();
+            if !cable_detected { messages.push("Windows doit présenter les deux extrémités de VB-CABLE pour envoyer du son dans un appel.".into()); }
+            if let Some(e) = &streams.cable.error { messages.push(format!("Sortie vers VB-CABLE indisponible. {e}")); }
+            if let Some(e) = &streams.mic.error { messages.push(format!("Capture du micro indisponible. {e}")); }
+            else if streams.wrote_call && streams.mic.active().is_none() {
+                messages.push("Aucun micro physique ouvert. Le câble transporte uniquement les sons du Deck.".into());
+            }
+            if let Some(e) = &streams.monitor.error { messages.push(format!("Retour casque indisponible. {e}")); }
+            if let Err(e) = &switched { messages.push(e.clone()); }
+            let mut g = lock();
+            g.status.running = streams.wrote_call || streams.monitor.active().is_some();
+            g.status.cable = cable_detected;
+            g.status.call_device = capture.as_ref().filter(|_| streams.wrote_call).map(|d| d.name.clone());
+            g.status.mic = streams.mic.active().map(|d| d.name.clone());
+            g.status.mic_id = streams.mic.active().map(|d| d.id.clone());
+            g.status.monitor = streams.monitor.active().map(|d| d.name.clone());
+            g.status.default_switched = switched.unwrap_or(false);
+            g.status.error = (!messages.is_empty()).then(|| messages.join(" "));
+            if !streams.wrote_call {
+                g.voices.retain(|v| !v.to_call);
+                g.pending.retain(|_, (_, call)| !*call);
             }
         }
-
-        if streams.is_none() || opened_gen != generation {
-            if Instant::now() < retry_at {
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-            streams = None;
-            let cable_render = cable_ids.0.clone().filter(|_| cable_ids.1.is_some());
-            match Streams::open(&settings, wanted_mic.clone(), cable_render.as_deref()) {
-                Ok((s, mic_name, monitor_name)) => {
-                    let mut g = lock();
-                    g.status.running = true;
-                    g.status.mic = mic_name;
-                    g.status.mic_id = s.mic_id.clone().filter(|_| s.mic.is_some());
-                    g.status.monitor = monitor_name;
-                    g.status.error = if s.cable.is_none() { Some("VB-CABLE n'est pas installé : les sons ne sont joués que dans ton casque".into()) } else { None };
-                    drop(g);
-                    streams = Some(s);
-                    opened_gen = generation;
-                }
-                Err(e) => {
-                    let mut g = lock();
-                    g.status.running = false;
-                    g.status.error = Some(e);
-                    retry_at = Instant::now() + Duration::from_secs(2);
-                    continue;
-                }
-            }
-        }
-
-        if let Some(s) = streams.as_mut() {
-            if let Err(e) = s.cycle(&settings) {
-                // Casque ou micro débranché : on rouvre après une courte pause.
-                streams = None;
-                let msg = if e.code() == AUDCLNT_E_DEVICE_INVALIDATED { "périphérique audio débranché, reconnexion…".to_string() } else { e.message().to_string() };
-                lock().status.error = Some(msg);
-                retry_at = Instant::now() + Duration::from_millis(500);
-                housekeeping_at = Instant::now();
-            }
-        }
+        lock().status.call_peak = if streams.peak_at.elapsed() < Duration::from_millis(500) { streams.peak } else { 0.0 };
         std::thread::sleep(Duration::from_millis(3));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dev(id: &str, cable: bool, default: bool) -> devices::Device {
-        devices::Device { id: id.into(), name: id.into(), is_cable: cable, is_default: default }
-    }
-
-    #[test]
-    fn picks_preferred_mic_then_fallbacks() {
-        let list = vec![dev("casque", false, false), dev("cable", true, true), dev("shure", false, false)];
-        assert_eq!(pick_mic(&["shure".into(), "casque".into()], &list, None).as_deref(), Some("shure"));
-        assert_eq!(pick_mic(&["absent".into(), "casque".into()], &list, None).as_deref(), Some("casque"));
-        assert_eq!(pick_mic(&[], &list, Some("shure")).as_deref(), Some("shure"));
-        // jamais le câble lui-même
-        assert_eq!(pick_mic(&["cable".into()], &list, None).as_deref(), Some("casque"));
-        assert_eq!(pick_mic(&[], &[dev("cable", true, true)], None), None);
-    }
+    drop(streams);
+    if let Err(e) = manage_default(&mut state, &devices::list(CAPTURE), None) { eprintln!("[soundboard] {e}"); }
+    unsafe { windows::Win32::Media::timeEndPeriod(1); }
 }

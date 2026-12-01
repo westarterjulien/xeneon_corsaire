@@ -6,13 +6,16 @@
 //! tourne ; le vrai micro choisi dans Windows est suivi, et rétabli en quittant.
 
 mod decode;
+mod defaults;
 pub mod devices;
 #[cfg(windows)]
 mod engine;
 pub mod mix;
 
+use defaults::Persisted;
 use mix::Voice;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
@@ -54,21 +57,28 @@ pub struct Status {
     pub running: bool,
     /// VB-CABLE installé.
     pub cable: bool,
+    /// Nom de l'entrée à choisir dans l'appli d'appel, après une écriture WASAPI réussie sur le câble.
+    pub call_device: Option<String>,
+    /// Crête récente du mélange effectivement écrit dans le câble, entre 0 et 1.
+    pub call_peak: f32,
     pub mic: Option<String>,
     pub mic_id: Option<String>,
     pub monitor: Option<String>,
-    /// « CABLE Output » est actuellement le micro par défaut (mis par nous).
+    /// La sélection du câble a été vérifiée pour les trois rôles de capture Windows.
     pub default_switched: bool,
     pub error: Option<String>,
     pub playing: Vec<Playing>,
 }
 
 /// État partagé entre les commandes et le fil audio.
+#[derive(Default)]
 pub(crate) struct Shared {
     pub settings: Settings,
-    /// Incrémenté à chaque changement de réglages : le moteur rouvre ses flux.
+    /// Les changements de périphériques demandent un recensement. Les volumes s'appliquent au mélange suivant.
     pub generation: u64,
     pub voices: Vec<Voice>,
+    pending: BTreeMap<String, (u64, bool)>,
+    sequence: u64,
     pub status: Status,
 }
 
@@ -76,7 +86,9 @@ pub(crate) static SHARED: Mutex<Shared> = Mutex::new(Shared {
     settings: Settings { enabled: false, mics: Vec::new(), monitor: None, monitor_volume: 0.6, call_volume: 0.8, switch_default: true },
     generation: 0,
     voices: Vec::new(),
-    status: Status { running: false, cable: false, mic: None, mic_id: None, monitor: None, default_switched: false, error: None, playing: Vec::new() },
+    pending: BTreeMap::new(),
+    sequence: 0,
+    status: Status { running: false, cable: false, call_device: None, call_peak: 0.0, mic: None, mic_id: None, monitor: None, default_switched: false, error: None, playing: Vec::new() },
 });
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -87,15 +99,6 @@ fn lock() -> std::sync::MutexGuard<'static, Shared> {
 
 // ---------- Micro par défaut : mémorisé sur disque pour le rétablir même après un plantage ----------
 
-#[derive(Serialize, Deserialize, Default, Clone)]
-#[serde(rename_all = "camelCase", default)]
-pub(crate) struct Persisted {
-    /// Vrai micro par défaut avant notre bascule vers « CABLE Output ».
-    pub previous_default: Option<String>,
-    /// Nous avons mis « CABLE Output » par défaut.
-    pub switched: bool,
-}
-
 fn state_path() -> Option<PathBuf> {
     APP.get()?.path().app_config_dir().ok().map(|d| d.join("soundboard-state.json"))
 }
@@ -104,13 +107,14 @@ pub(crate) fn load_persisted() -> Persisted {
     state_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-pub(crate) fn save_persisted(p: &Persisted) {
-    if let (Some(path), Ok(json)) = (state_path(), serde_json::to_string(p)) {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, json);
+pub(crate) fn save_persisted(p: &Persisted) -> Result<(), String> {
+    let path = state_path().ok_or("dossier de configuration indisponible")?;
+    let json = serde_json::to_vec(p).map_err(|e| e.to_string())?;
+    let temp = path.with_extension("json.tmp");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    std::fs::write(&temp, json).and_then(|_| std::fs::rename(temp, path)).map_err(|e| e.to_string())
 }
 
 /// L'utilisateur a choisi un autre micro dans Windows : l'interface le met en tête des préférences.
@@ -138,7 +142,7 @@ pub fn start(app: &AppHandle) {
 /// En quittant : le vrai micro redevient le micro par défaut.
 pub fn shutdown() {
     #[cfg(windows)]
-    engine::restore_default();
+    engine::shutdown();
 }
 
 // ---------- Bibliothèque de sons (dossier de l'appli, géré pour l'utilisateur) ----------
@@ -226,7 +230,11 @@ pub async fn sounds_add(app: AppHandle) -> Result<Vec<SoundFile>, String> {
 /// Supprime le fichier du dossier de l'appli (et arrête le son s'il joue).
 #[tauri::command]
 pub fn sounds_remove(app: AppHandle, id: String, file: String) -> Result<(), String> {
-    lock().voices.retain(|v| v.id != id);
+    {
+        let mut g = lock();
+        g.pending.remove(&id);
+        g.voices.retain(|v| v.id != id);
+    }
     let path = sound_path(&app, &file)?;
     decode::forget(&path);
     match std::fs::remove_file(&path) {
@@ -237,31 +245,59 @@ pub fn sounds_remove(app: AppHandle, id: String, file: String) -> Result<(), Str
 
 // ---------- Lecture ----------
 
+impl Shared {
+    fn check_output(&self, to_call: bool) -> Result<(), String> {
+        if !self.settings.enabled { return Err("Soundboard désactivée dans le Studio.".into()) }
+        if !self.status.running {
+            return Err(self.status.error.clone().unwrap_or_else(|| "Ouverture des périphériques audio en cours.".into()));
+        }
+        if to_call && self.status.call_device.is_none() {
+            return Err(self.status.error.clone().unwrap_or_else(|| "Envoi dans l’appel indisponible. Vérifie VB-CABLE dans le Studio.".into()));
+        }
+        if !to_call && self.status.monitor.is_none() {
+            return Err("Retour casque indisponible. Choisis une sortie physique dans le Studio.".into());
+        }
+        Ok(())
+    }
+
+    /// Un second appui sur la même destination arrête le son, y compris pendant son décodage.
+    fn begin_play(&mut self, id: &str, to_call: bool) -> Result<Option<u64>, String> {
+        let same_route = self.voices.iter().any(|v| v.id == id && v.to_call == to_call)
+            || self.pending.get(id).is_some_and(|&(_, route)| route == to_call);
+        if same_route {
+            self.pending.remove(id);
+            self.voices.retain(|v| v.id != id);
+            return Ok(None);
+        }
+        self.check_output(to_call)?;
+        self.voices.retain(|v| v.id != id);
+        self.sequence = self.sequence.wrapping_add(1);
+        self.pending.insert(id.to_owned(), (self.sequence, to_call));
+        Ok(Some(self.sequence))
+    }
+}
+
 /// Lance le son, ou l'arrête s'il joue déjà. Renvoie vrai s'il joue désormais.
 /// `start` / `end` : passage à jouer en secondes (end = 0 : jusqu'à la fin). `to_call` : faux pour l'écoute seule.
 #[tauri::command]
 pub async fn sb_play(app: AppHandle, id: String, file: String, volume: f32, start: f64, end: f64, to_call: bool) -> Result<bool, String> {
-    {
-        let mut g = lock();
-        if g.voices.iter().any(|v| v.id == id) {
-            g.voices.retain(|v| v.id != id);
-            return Ok(false);
-        }
-        if !g.status.running {
-            return Err(if g.settings.enabled { g.status.error.clone().unwrap_or_else(|| "soundboard en cours de démarrage".into()) } else { "soundboard désactivée (Studio → Soundboard)".into() });
-        }
-    }
     let path = sound_path(&app, &file)?;
-    let samples = tauri::async_runtime::spawn_blocking(move || decode::load(&path)).await.map_err(|e| e.to_string())??;
+    let Some(ticket) = lock().begin_play(&id, to_call)? else { return Ok(false) };
+    let decoded = tauri::async_runtime::spawn_blocking(move || decode::load(&path)).await;
     let mut g = lock();
-    g.voices.retain(|v| v.id != id);
+    if g.pending.get(&id) != Some(&(ticket, to_call)) { return Ok(false); }
+    g.pending.remove(&id);
+    g.check_output(to_call)?;
+    let samples = decoded.map_err(|e| e.to_string())??;
     g.voices.push(Voice::new(id, samples, start, end, volume, to_call));
     Ok(true)
 }
 
 #[tauri::command]
 pub fn sb_stop_all() {
-    lock().voices.clear();
+    let mut g = lock();
+    g.pending.clear();
+    g.voices.clear();
 }
 
 #[tauri::command]
@@ -278,8 +314,15 @@ pub fn sb_status() -> Status {
 #[tauri::command]
 pub fn sb_configure(settings: Settings) {
     let mut g = lock();
+    if !settings.enabled {
+        g.pending.clear();
+        g.voices.clear();
+    }
+    if (g.settings.enabled, &g.settings.mics, &g.settings.monitor, g.settings.switch_default)
+        != (settings.enabled, &settings.mics, &settings.monitor, settings.switch_default) {
+        g.generation += 1;
+    }
     g.settings = settings;
-    g.generation += 1;
 }
 
 #[derive(Serialize)]
@@ -296,7 +339,7 @@ pub async fn sb_devices() -> Result<DeviceList, String> {
     #[cfg(windows)]
     {
         tauri::async_runtime::spawn_blocking(|| {
-            engine::com();
+            let _apartment = engine::com();
             DeviceList { inputs: devices::list(devices::CAPTURE), outputs: devices::list(devices::RENDER), previous_default: load_persisted().previous_default }
         })
         .await
@@ -308,7 +351,26 @@ pub async fn sb_devices() -> Result<DeviceList, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_name;
+    use super::*;
+
+    #[test]
+    fn preview_switches_to_call_and_a_second_press_cancels_pending_audio() {
+        let mut g = Shared::default();
+        g.settings.enabled = true;
+        g.status.running = true;
+        g.status.monitor = Some("Casque".into());
+        assert!(g.begin_play("son", true).is_err());
+        let preview = g.begin_play("son", false).unwrap().unwrap();
+        g.status.call_device = Some("CABLE Output".into());
+        let call = g.begin_play("son", true).unwrap().unwrap();
+        assert_ne!(preview, call);
+        assert_eq!(g.pending.get("son"), Some(&(call, true)));
+        assert_eq!(g.begin_play("son", true).unwrap(), None);
+        assert!(g.pending.is_empty());
+        g.status.monitor = None;
+        assert!(g.begin_play("son", false).is_err());
+        assert!(g.begin_play("son", true).unwrap().is_some());
+    }
 
     #[test]
     fn sound_names_stay_in_folder() {

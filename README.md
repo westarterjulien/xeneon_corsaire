@@ -59,15 +59,20 @@ npm run tauri build    # installateur dans src-tauri\target\release\bundle\
 Studio → **Soundboard** :
 1. Installer une fois [VB-CABLE](https://vb-audio.com/Cable/) (gratuit) : clic droit sur `VBCABLE_Setup_x64.exe` → Exécuter en
    tant qu'administrateur → Install Driver, puis redémarrer.
-2. Activer la soundboard. Edge Studio mélange ton vrai micro et les sons et les envoie dans « CABLE Output », qui devient
-   le micro par défaut de Windows tant qu'Edge Studio tourne (ton vrai micro revient en quittant). Dans Teams, Meet,
-   WhatsApp, Discord : laisser le micro sur « Par défaut ».
+2. Activer la soundboard et choisir ton micro physique dans le Studio. Edge Studio écrit le mélange dans **CABLE Input**.
+   Dans Discord, ouvrir **Paramètres utilisateur → Voix et vidéo**, choisir **CABLE Output (VB-Audio Virtual Cable)** en entrée et le casque en sortie.
+   Les applis réglées sur le micro par défaut suivent aussi le câble si l’option automatique est activée. Edge Studio mémorise et rétablit les micros de chaque rôle Windows.
 3. **Ajouter des sons** (MP3, WAV, OGG, FLAC) : ils sont copiés dans le dossier de l'appli ; les supprimer dans le Studio
    efface le fichier. **Créer la page Stream Deck** : une page entière de touches (tes autres pages ne changent pas).
 
 Micro utilisé : le premier branché de la liste du Studio ; changer de micro dans Windows est repris automatiquement, et la
 touche « Micro » de l'Edge passe de l'un à l'autre. Les sons s'entendent aussi dans ton casque (volume séparé).
 Edge Studio doit tourner pendant les appels (sinon le micro par défaut est déjà rétabli).
+
+Pour localiser un silence, cliquer sur **Tester dans l’appel** et regarder **Signal envoyé à VB-CABLE** dans le Studio.
+Le bouton ▶ donne une écoute locale. Le niveau du Studio mesure le mélange écrit dans le câble. Le **test du micro** de Discord permet ensuite d’écouter ce que Discord reçoit.
+Si seule la voix passe, vérifier le volume du son et **Sons dans l’appel**, puis essayer la suppression du bruit sur **Aucune** dans Discord.
+En mode **Appuyer pour parler**, maintenir la touche pendant la lecture. Un casque indisponible laisse la sortie d’appel fonctionner.
 
 ### Toucher l'Edge pendant un jeu
 

@@ -41,7 +41,7 @@ export function SoundboardPanel({ config, setConfig, onShowPage }: { config: App
   const sb = config.soundboard;
   const patch = (p: Partial<SoundboardConfig>) => setConfig((c) => (c ? { ...c, soundboard: { ...c.soundboard, ...p } } : c));
   const patchSound = (id: string, p: Partial<SoundDef>) => setConfig((c) => (c ? { ...c, soundboard: { ...c.soundboard, sounds: c.soundboard.sounds.map((s) => (s.id === id ? { ...s, ...p } : s)) } } : c));
-  const { value: status } = useSbStatus(true);
+  const { value: status, error: statusError } = useSbStatus(true);
   const [devices, setDevices] = useState<SbDevices | null>(null);
   const [adding, setAdding] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -130,14 +130,15 @@ export function SoundboardPanel({ config, setConfig, onShowPage }: { config: App
 
   // ---------- État ----------
   let state: { tone: "off" | "ok" | "warn" | "err"; title: string; detail: string };
-  if (!sb.enabled) state = { tone: "off", title: "Désactivée", detail: "Les touches de son ne jouent rien et ton micro n'est pas modifié." };
+  if (!sb.enabled) state = { tone: "off", title: "Désactivée", detail: status?.error ?? "Active la soundboard pour utiliser les touches de son." };
+  else if (statusError) state = { tone: "err", title: "État audio indisponible", detail: statusError };
   else if (!status?.running) state = { tone: "err", title: "Arrêtée", detail: status?.error ?? "Démarrage…" };
-  else if (!cableOk) state = { tone: "warn", title: "Sons dans ton casque seulement", detail: "Installe VB-CABLE pour que tes interlocuteurs les entendent." };
+  else if (!status.callDevice) state = { tone: "warn", title: "Envoi dans l’appel indisponible", detail: status.error ?? "Vérifie que CABLE Input et CABLE Output sont activés dans Windows." };
   else
     state = {
-      tone: status.error ? "warn" : "ok",
+      tone: status.error || sb.callVolume === 0 ? "warn" : "ok",
       title: "En marche",
-      detail: status.error ?? `${status.mic ?? "Aucun micro"} + sons → « CABLE Output »${status.defaultSwitched ? ", micro par défaut de Windows" : ""}`,
+      detail: status.error ?? (sb.callVolume === 0 ? "Le volume des sons dans l’appel est à zéro." : `${status.mic ?? "Sons du Deck"} → ${status.callDevice}`),
     };
 
   return (
@@ -153,6 +154,19 @@ export function SoundboardPanel({ config, setConfig, onShowPage }: { config: App
         </div>
         <span className="sb-dot" />
       </div>
+
+      {sb.enabled && status?.callDevice && (
+        <Section title="Envoi vers l’appel" icon="mic">
+          <label className="sb-signal">
+            {isTauri ? "Signal envoyé à VB-CABLE" : "Signal simulé vers VB-CABLE"}
+            <meter min={0} max={1} value={status.callPeak} />
+          </label>
+          <p className="sb-help">
+            Dans Discord, ouvre <b>Voix et vidéo</b>, choisis <b>{status.callDevice}</b> comme périphérique d’entrée et ton casque en sortie.
+            Clique sur <b>Tester dans l’appel</b> pour vérifier que le niveau monte. Le bouton ▶ sert à écouter au casque.
+          </p>
+        </Section>
+      )}
 
       {sb.enabled && status && !cableOk && (
         <div className="sb-install">
@@ -197,8 +211,8 @@ export function SoundboardPanel({ config, setConfig, onShowPage }: { config: App
               <span>
                 <b>Micro par défaut automatique</b>
                 <small>
-                  « CABLE Output » devient le micro par défaut de Windows tant qu'Edge Studio tourne ; ton vrai micro revient en quittant. Dans Teams, Meet, WhatsApp,
-                  Discord : laisse le micro sur « Par défaut ».
+                  Windows utilise le câble pour les applications et les communications une fois le mixage prêt. Les micros d’origine sont rétablis à l’arrêt.
+                  {status?.defaultSwitched && " Le câble est sélectionné pour les trois rôles Windows."}
                 </small>
               </span>
             </label>
@@ -222,9 +236,8 @@ export function SoundboardPanel({ config, setConfig, onShowPage }: { config: App
           <div className="sb-tip">
             <Icon name="bulb" />
             <p>
-              Son haché ou coupé chez tes interlocuteurs ? C'est la réduction de bruit de l'appli d'appel. <b>Teams</b> : Paramètres → Appareils → Suppression du bruit
-              « Faible » ou mode musique haute fidélité. <b>Discord</b> : Voix et vidéo → Suppression du bruit « Aucune ». <b>Meet</b> : Paramètres → Audio → Réduction
-              du bruit désactivée.
+              Si ta voix passe mais que Discord coupe les sons, essaie la suppression du bruit sur <b>Aucune</b> dans Voix et vidéo.
+              En mode Appuyer pour parler, maintiens la touche pendant le son. Dans Teams, essaie le mode musique haute fidélité. Dans Meet, essaie de désactiver la réduction du bruit.
             </p>
           </div>
         </div>
@@ -272,8 +285,8 @@ export function SoundboardPanel({ config, setConfig, onShowPage }: { config: App
                       </div>
                       {p && <span className="sb-progress" style={{ "--p": p.len ? p.pos / p.len : 0 } as CSSProperties} />}
                     </div>
-                    <button className="sx-icon-btn" onClick={() => void play(s, true)} title="Tester dans l'appel (tes interlocuteurs l'entendent)" aria-label="Tester dans l'appel">
-                      <Icon name="chat" />
+                    <button className="sx-btn" onClick={() => void play(s, true)} title="Envoyer ce son vers le micro virtuel" aria-label="Tester dans l'appel">
+                      <Icon name="chat" /> Tester dans l’appel
                     </button>
                     {confirmDelete === s.id ? (
                       <button className="sx-btn sx-btn-danger sb-confirm" onClick={() => void remove(s)}>Supprimer ?</button>

@@ -67,9 +67,9 @@ export function useSoundboardApi(config: AppConfig | null, setConfig: (fn: (c: A
   );
 }
 
-/** Edge uniquement : transmet les réglages au moteur audio et suit le micro choisi dans Windows. */
-export function useSoundboardEngine(config: AppConfig | null, setConfig: (fn: (c: AppConfig | null) => AppConfig | null) => void) {
-  const sb = config?.soundboard;
+/** L'Edge pilote le moteur natif. En démo chaque fenêtre a son propre moteur simulé. */
+export function useSoundboardEngine(config: AppConfig | null, setConfig: (fn: (c: AppConfig | null) => AppConfig | null) => void, active = true) {
+  const sb = active ? config?.soundboard : undefined;
   const key = sb ? JSON.stringify([sb.enabled, sb.mics, sb.monitor, sb.monitorVolume, sb.callVolume, sb.switchDefault]) : "";
   useEffect(() => {
     if (!sb) return;
@@ -77,6 +77,7 @@ export function useSoundboardEngine(config: AppConfig | null, setConfig: (fn: (c
     void bridge.sbConfigure(settings).catch((e) => console.error("[soundboard]", e));
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
+    if (!active) return;
     let off: (() => void) | undefined;
     let alive = true;
     void bridge
@@ -86,5 +87,5 @@ export function useSoundboardEngine(config: AppConfig | null, setConfig: (fn: (c
       alive = false;
       off?.();
     };
-  }, [setConfig]);
+  }, [setConfig, active]);
 }

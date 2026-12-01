@@ -256,7 +256,9 @@ kbd { font: 600 11px/1 "Inter Variable", sans-serif; padding: 4px 7px; border-ra
 .sb-hero { display: flex; align-items: center; gap: 14px; padding: 14px 16px; border-radius: var(--s-radius); background: var(--s-card); border: 1px solid var(--s-border); }
 .sb-hero-text { flex: 1; min-width: 0; }
 .sb-hero-text b { display: block; font-size: 15px; font-weight: 600; }
-.sb-hero-text small { display: block; margin-top: 3px; color: var(--s-muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sb-hero-text small { display: block; margin-top: 3px; color: var(--s-muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.sb-signal { display: flex; align-items: center; gap: 12px; font-size: 13px; }
+.sb-signal meter { flex: 1; min-width: 40px; }
 .sb-main-switch { align-items: center; }
 .sb-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--s-faint); flex-shrink: 0; }
 .sb-hero.is-ok .sb-dot { background: #34d399; box-shadow: 0 0 0 4px rgba(52, 211, 153, .15); }
